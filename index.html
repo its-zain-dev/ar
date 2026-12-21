@@ -1211,7 +1211,7 @@
           try {
             const source = createPersonDetectorWorkerSource();
             workerUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
-            const worker = new Worker(workerUrl);
+            const worker = new Worker(workerUrl, { type: 'module', name: 'ar-person-detector' });
             state.detectorWorker = worker;
             state.detectorWorkerUrl = workerUrl;
 
@@ -1231,7 +1231,7 @@
                 reject(new Error(message.error || 'MediaPipe initialization failed'));
               } else if (message.type === 'DETECT_RESULT') {
                 state.detectorPending = false;
-                state.detectorIntervalMs = Math.max(500, Math.min(1000, (Number(message.inferenceMs) || 300) * 1.7));
+                state.detectorIntervalMs = Math.max(280, Math.min(900, (Number(message.inferenceMs) || 300) * 1.35));
                 const detections = normalizePersonDetections({
                   detections: message.detections || [],
                   frameWidth: message.frameWidth,
@@ -1398,7 +1398,7 @@
 
           // Reject tiny, flat, or implausibly wide detections before they can be selected.
           if (h < 0.095 || w < 0.025 || w * h < 0.0035 || w / Math.max(0.001, h) > 1.65) continue;
-          candidates.push({ box: { x, y, w, h }, score });
+          candidates.push({ box: { x, y, w, h }, score, className: 'person' });
         }
         return candidates.sort((a, b) => b.score - a.score).slice(0, 5);
       }
@@ -1440,6 +1440,7 @@
                 h: old.h * (1 - mix) + current.h * mix
               },
               score: detection.score,
+              className: 'person',
               hits: bestTrack.misses > 0 ? bestTrack.hits : bestTrack.hits + 1,
               misses: 0,
               lastSeen: now
@@ -1449,6 +1450,7 @@
               id: state.nextPersonTrackId++,
               box: detection.box,
               score: detection.score,
+              className: 'person',
               hits: 1,
               misses: 0,
               lastSeen: now
@@ -1468,7 +1470,7 @@
 
         if (state.selectedTrackId == null) return;
         const selected = nextTracks.find(track => track.id === state.selectedTrackId);
-        if (selected && selected.misses === 0 && selected.hits >= 2) {
+        if (selected && selected.className === 'person' && selected.misses === 0 && selected.hits >= 2) {
           state.targetBox = videoBoxToViewport(selected.box);
           state.targetLastSeen = now;
           state.targetConfidence = selected.score;
@@ -1500,7 +1502,7 @@
         let bestScore = -Infinity;
 
         for (const track of state.personTracks) {
-          if (track.misses !== 0 || track.hits < 2 || now - track.lastSeen > state.detectorIntervalMs * 1.8) continue;
+          if (track.className !== 'person' || track.misses !== 0 || track.hits < 2 || now - track.lastSeen > state.detectorIntervalMs * 1.8) continue;
           const b = track.box;
           if (point.x < b.x || point.x > b.x + b.w || point.y < b.y || point.y > b.y + b.h) continue;
           const center = centerDistance(b, { x: point.x, y: point.y, w: 0, h: 0 });
@@ -1543,8 +1545,10 @@
         // Resize to 320px wide while preserving the camera's real aspect ratio.
         // Fall back to the native frame on browsers without resize support.
         const sourceWidth = video.videoWidth || 640;
-        const frameWidth = Math.min(320, sourceWidth);
-        const frameHeight = Math.max(1, Math.round(frameWidth * (video.videoHeight || 360) / sourceWidth));
+        const sourceHeight = video.videoHeight || 360;
+        const resizeScale = Math.min(1, 320 / Math.max(sourceWidth, sourceHeight));
+        const frameWidth = Math.max(1, Math.round(sourceWidth * resizeScale));
+        const frameHeight = Math.max(1, Math.round(sourceHeight * resizeScale));
         createImageBitmap(video, { resizeWidth: frameWidth, resizeHeight: frameHeight, resizeQuality: 'low' })
           .catch(() => createImageBitmap(video))
           .then(bitmap => {
@@ -1828,8 +1832,10 @@
             return;
           }
           const targetAge = performance.now() - state.targetLastSeen;
+          const selectedTrack = state.personTracks.find(track => track.id === state.selectedTrackId);
           const maxTargetAge = Math.min(950, Math.max(600, state.detectorIntervalMs + 180));
-          if (state.trackMisses > 0 || targetAge > maxTargetAge ||
+          if (!selectedTrack || selectedTrack.className !== 'person' || selectedTrack.misses !== 0 ||
+              selectedTrack.hits < 2 || state.trackMisses > 0 || targetAge > maxTargetAge ||
               state.targetConfidence < 0.65) {
             showToast('الشخص غير مؤكد حالياً — انتظر تحديث كاشف الأشخاص');
             return;
