@@ -566,7 +566,7 @@
         lastPersonDetectionAt: 0,
         lastDetectorVideoTime: -1,
         detectorTimestamp: 0,
-        detectorIntervalMs: 650,
+        detectorIntervalMs: 500,
         // Gyro
         gamma: 0,
         beta: 0,
@@ -1231,7 +1231,7 @@
                 reject(new Error(message.error || 'MediaPipe initialization failed'));
               } else if (message.type === 'DETECT_RESULT') {
                 state.detectorPending = false;
-                state.detectorIntervalMs = Math.max(650, Math.min(1400, (Number(message.inferenceMs) || 300) * 2.2));
+                state.detectorIntervalMs = Math.max(500, Math.min(1000, (Number(message.inferenceMs) || 300) * 1.7));
                 updatePersonTracks({
                   detections: message.detections || [],
                   frameWidth: message.frameWidth,
@@ -1539,9 +1539,12 @@
         const timestamp = Math.max(now, state.detectorTimestamp + 1);
         state.detectorTimestamp = timestamp;
 
-        // Resize before inference: 320x180 keeps transfer and preprocessing light.
+        // Resize to 320px wide while preserving the camera's real aspect ratio.
         // Fall back to the native frame on browsers without resize support.
-        createImageBitmap(video, { resizeWidth: 320, resizeHeight: 180, resizeQuality: 'low' })
+        const sourceWidth = video.videoWidth || 640;
+        const frameWidth = Math.min(320, sourceWidth);
+        const frameHeight = Math.max(1, Math.round(frameWidth * (video.videoHeight || 360) / sourceWidth));
+        createImageBitmap(video, { resizeWidth: frameWidth, resizeHeight: frameHeight, resizeQuality: 'low' })
           .catch(() => createImageBitmap(video))
           .then(bitmap => {
           if (!state.inMatch || !state.detectorWorker || !state.detectorReady) {
@@ -1687,7 +1690,7 @@
         state.nextPersonTrackId = 1;
         state.lastPersonDetectionAt = 0;
         state.lastDetectorVideoTime = -1;
-        state.detectorIntervalMs = 650;
+        state.detectorIntervalMs = 500;
         document.getElementById('hud-status').textContent = 'تشغيل كاشف الأشخاص...';
         requestFullscreenSafe();
 
@@ -1744,7 +1747,7 @@
         state.nextPersonTrackId = 1;
         state.lastPersonDetectionAt = 0;
         state.lastDetectorVideoTime = -1;
-        state.detectorIntervalMs = 650;
+        state.detectorIntervalMs = 500;
         state.myHp = 100;
         state.myArmor = 60;
         state.oppHp = 100;
