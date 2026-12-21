@@ -1248,10 +1248,13 @@
         let bestY = state.trackCenterY;
         let bestScore = Infinity;
         const searchX = 12, searchY = 8;
-        const minX = Math.max(5, state.trackCenterX - searchX);
-        const maxX = Math.min(SW - 6, state.trackCenterX + searchX);
-        const minY = Math.max(7, state.trackCenterY - searchY);
-        const maxY = Math.min(SH - 8, state.trackCenterY + searchY);
+        // Array indices must be integers; the smoothed center is intentionally fractional.
+        const baseX = Math.round(state.trackCenterX);
+        const baseY = Math.round(state.trackCenterY);
+        const minX = Math.max(5, baseX - searchX);
+        const maxX = Math.min(SW - 6, baseX + searchX);
+        const minY = Math.max(7, baseY - searchY);
+        const maxY = Math.min(SH - 8, baseY + searchY);
 
         for (let y = minY; y <= maxY; y += 1) {
           for (let x = minX; x <= maxX; x += 1) {
