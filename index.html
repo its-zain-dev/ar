@@ -597,7 +597,7 @@
 
       // Person boxes are detected on-device; no frame pixels are sent to a server.
       const PERSON_MODEL_URL =
-        'https://storage.googleapis.com/mediapipe-models/object_detector/ssd_mobilenet_v2/float16/1/ssd_mobilenet_v2.tflite';
+        'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite';
       const MEDIAPIPE_VERSION = '1.5.0';
 
       function showToast(msg, ms = 1400) {
@@ -1164,7 +1164,7 @@
           '      const files = await mp.FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + data.version + "/wasm");',
           '      detector = await mp.ObjectDetector.createFromOptions(files, {',
           '        baseOptions: { modelAssetPath: data.modelUrl, delegate: "CPU" },',
-          '        runningMode: "VIDEO", scoreThreshold: 0.62, maxResults: 5, categoryAllowlist: ["person"]',
+          '        runningMode: "VIDEO", scoreThreshold: 0.65, maxResults: 5, categoryAllowlist: ["person"]',
           '      });',
           '      if (closing) { try { detector.close(); } catch (_) {} self.close(); return; }',
           '      self.postMessage({ type: "READY" });',
@@ -1387,7 +1387,7 @@
               score = Math.max(score, Number(category.score) || 0);
             }
           }
-          if (!isPerson || score < 0.62) continue;
+          if (!isPerson || score < 0.65) continue;
 
           const b = detection.boundingBox;
           if (!b) continue;
@@ -1828,8 +1828,9 @@
             return;
           }
           const targetAge = performance.now() - state.targetLastSeen;
-          if (state.trackMisses > 0 || targetAge > Math.max(1100, state.detectorIntervalMs * 1.8) ||
-              state.targetConfidence < 0.62) {
+          const maxTargetAge = Math.min(950, Math.max(600, state.detectorIntervalMs + 180));
+          if (state.trackMisses > 0 || targetAge > maxTargetAge ||
+              state.targetConfidence < 0.65) {
             showToast('الشخص غير مؤكد حالياً — انتظر تحديث كاشف الأشخاص');
             return;
           }
@@ -1905,12 +1906,21 @@
           state.conn.send({ type: 'shot', weapon: w.id });
         }
 
-        // STRICT CHECK: Target MUST be locked AND center crosshair MUST be inside targetBox!
+        // Require the reticle to land inside the central body region, not the loose box edges.
         const tb = state.targetBox;
         let isHit = false;
         let zone = null;
-        if (tb && 0.5 >= tb.x && 0.5 <= tb.x + tb.w && 0.5 >= tb.y && 0.5 <= tb.y + tb.h) {
-          isHit = true;
+        if (tb) {
+          const hitX = tb.x + tb.w * 0.15;
+          const hitY = tb.y + tb.h * 0.05;
+          const hitW = tb.w * 0.70;
+          const hitH = tb.h * 0.90;
+          if (0.5 >= hitX && 0.5 <= hitX + hitW &&
+              0.5 >= hitY && 0.5 <= hitY + hitH) {
+            isHit = true;
+          }
+        }
+        if (isHit) {
           const relY = (0.5 - tb.y) / tb.h;
           if (relY < 0.22) zone = 'الرأس';
           else if (relY < 0.66) zone = 'الصدر';
