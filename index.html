@@ -743,6 +743,7 @@
       const soloHitMeshes = [];
       const soloRayHits = [];
       const soloRaycaster = new THREE.Raycaster();
+      const centerReticleNdc = new THREE.Vector2(0, 0);
       const nearestTargetWorld = new THREE.Vector3();
       const projectedTarget = new THREE.Vector3();
 
@@ -1009,10 +1010,11 @@
         weaponRoot.add(m);
       });
 
-      // 3D ejected brass shells
+      // 3D ejected brass shells; reuse one geometry for every casing.
       const shells3D = [];
+      const shellGeometry = new THREE.CylinderGeometry(0.006, 0.006, 0.032, 8);
       function spawnShell3D() {
-        const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.032, 8), matBrass);
+        const mesh = new THREE.Mesh(shellGeometry, matBrass);
         mesh.position.set(weaponRoot.position.x + 0.04, weaponRoot.position.y + 0.08, weaponRoot.position.z + 0.05);
         scene.add(mesh);
         shells3D.push({
@@ -1228,13 +1230,15 @@
           distM: 8
         };
         state.lastTrackTime = performance.now();
+        const status = document.getElementById('hud-status');
+        if (status) status.textContent = 'الهدف مثبت';
         showToast('تم تثبيت التتبع — وجّه المؤشر نحو الخصم', 2200);
       }
 
       // CPU-only grayscale template matching at 96x54, limited to a small search window.
       // Runs at 8 FPS and evaluates only 63 sample points per candidate position.
       function updateTargetTracking(now) {
-        if (state.mode !== 'multi' || !state.targetTemplate || !state.camActive) return;
+        if (!state.inMatch || state.mode !== 'multi' || !state.targetTemplate || !state.camActive) return;
         if (now - state.lastTrackTime < 125) return;
         state.lastTrackTime = now;
         if (!captureGrayFrame()) return;
@@ -1278,6 +1282,8 @@
           state.trackMisses++;
           if (state.trackMisses >= 5) {
             clearTargetLock();
+            const status = document.getElementById('hud-status');
+            if (status) status.textContent = 'المس الخصم لتثبيت التتبع';
             showToast('فقدت التتبع — المس الخصم لتثبيته من جديد');
           }
           return;
@@ -1466,6 +1472,7 @@
         state.soloScore = 0;
         state.soloHits = 0;
         state.soloStartTime = performance.now();
+        clearTargetLock();
         state.lookYaw = 0;
         state.lookPitch = 0;
         state.hasGyroData = false;
@@ -1586,7 +1593,7 @@
 
         // Solo 360° AR Mode: real raycast against anchored 3D targets
         if (state.mode === 'solo') {
-          soloRaycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+          soloRaycaster.setFromCamera(centerReticleNdc, camera);
           soloRayHits.length = 0;
           const hits = soloRaycaster.intersectObjects(soloHitMeshes, false, soloRayHits);
           if (hits.length > 0) {
@@ -1725,7 +1732,13 @@
       document.getElementById('btn-exit-menu').addEventListener('click', () => {
         cleanupPeer();
         clearSoloTargets();
+        clearTargetLock();
         state.inMatch = false;
+        if (state.stream) {
+          state.stream.getTracks().forEach(track => track.stop());
+          state.stream = null;
+        }
+        state.camActive = false;
         hud.classList.add('hidden');
         resultOverlay.classList.add('hidden');
         waitPanel.classList.add('hidden');
@@ -1864,7 +1877,7 @@
           const cx = W / 2, cy = H / 2;
           let aimOnTarget = false;
           if (state.mode === 'solo') {
-            soloRaycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+            soloRaycaster.setFromCamera(centerReticleNdc, camera);
             soloRayHits.length = 0;
             aimOnTarget = soloRaycaster.intersectObjects(soloHitMeshes, false, soloRayHits).length > 0;
           } else if (state.targetBox) {
