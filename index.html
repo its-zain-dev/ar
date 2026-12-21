@@ -1244,7 +1244,12 @@
               state.detectorError = true;
               state.detectorReady = false;
               state.detectorLoading = false;
-              reject(new Error(event.message || 'Person detector worker failed'));
+              if (state.detectorWorker === worker) state.detectorWorker = null;
+              if (state.detectorPromise && state.detectorReady === false) state.detectorPromise = null;
+              try { worker.terminate(); } catch (_) {}
+              const error = new Error(event.message || 'Person detector worker failed');
+              if (state.detectorLoading) reject(error);
+              else if (state.inMatch) showToast('تعطل عامل كشف الأشخاص. اضغط إطلاق لإعادة تشغيله.', 3000);
             };
 
             worker.postMessage({
@@ -1474,7 +1479,7 @@
       }
 
       function lockTargetAtScreen(clientX, clientY) {
-        if (!state.camActive || !state.personDetector || video.readyState < 2) {
+        if (!state.camActive || !state.detectorWorker || !state.detectorReady || video.readyState < 2) {
           showToast('كاشف الأشخاص أو الكاميرا بعده مو جاهز');
           return;
         }
