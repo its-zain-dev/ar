@@ -555,7 +555,9 @@
         lastCvTime: 0,
         personModel: null,
         modelLoading: false,
+        modelPromise: null,
         detectBusy: false,
+        lastLightTime: 0,
         // Gyro
         gamma: 0,
         beta: 0,
@@ -1015,9 +1017,11 @@
           video.srcObject = stream;
           await video.play();
           state.camActive = true;
+          return true;
         } catch (_) {
           state.camActive = false;
           showToast('اسمح بإذن الكاميرا للعب بالواقع المعزز', 2400);
+          return false;
         }
       }
 
@@ -1126,23 +1130,45 @@
       }
 
       async function ensurePersonModel() {
-        if (state.personModel || state.modelLoading) return;
+        if (state.personModel) return state.personModel;
+        if (state.modelPromise) return state.modelPromise;
+
         state.modelLoading = true;
-        showToast('جاري تشغيل الكشف التلقائي...', 2000);
-        try {
-          if (typeof tf === 'undefined') {
-            await loadScriptOnce('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js');
+        showToast('جاري تنزيل نموذج كشف الأشخاص...', 2600);
+        state.modelPromise = (async () => {
+          try {
+            if (typeof tf === 'undefined') {
+              await loadScriptOnce('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js');
+            }
+            if (typeof tf === 'undefined') throw new Error('TensorFlow.js failed to load');
+
+            if (typeof cocoSsd === 'undefined') {
+              await loadScriptOnce('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+            }
+            if (typeof cocoSsd === 'undefined') throw new Error('COCO-SSD failed to load');
+
+            let backendReady = await tf.setBackend('webgl').catch(() => false);
+            if (!backendReady) backendReady = await tf.setBackend('cpu').catch(() => false);
+            await tf.ready();
+            if (!backendReady) throw new Error('No TensorFlow backend available');
+
+            // cocoSsd.load downloads the actual pretrained Lite MobileNet weights.
+            state.personModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+            showToast('اكتمل تنزيل نموذج كشف الأشخاص', 2400);
+            const status = document.getElementById('hud-status');
+            if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'متصل';
+            return state.personModel;
+          } catch (err) {
+            state.modelPromise = null;
+            const status = document.getElementById('hud-status');
+            if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'فشل تحميل النموذج';
+            showToast('فشل تحميل نموذج الكشف. افحص الإنترنت واضغط إطلاق للمحاولة مجدداً.', 4200);
+            return null;
+          } finally {
+            state.modelLoading = false;
           }
-          if (typeof cocoSsd === 'undefined') {
-            await loadScriptOnce('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
-          }
-          state.personModel = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
-          showToast('الكشف التلقائي جاهز');
-        } catch (_) {
-          showToast('تعذر تحميل الكشف التلقائي — تأكد من الإنترنت', 2400);
-        } finally {
-          state.modelLoading = false;
-        }
+        })();
+        return state.modelPromise;
       }
 
       // Lightweight automatic person detection (~4fps) + ambient lighting sync
@@ -1150,7 +1176,8 @@
         if (!state.camActive || video.readyState < 2) return;
 
         // Cheap ambient light check every ~350ms
-        if (now - state.lastCvTime > 350) {
+        if (now - state.lastLightTime > 350) {
+          state.lastLightTime = now;
           sampleCtx.drawImage(video, 0, 0, 16, 9);
           const d = sampleCtx.getImageData(0, 0, 16, 9).data;
           let lum = 0;
@@ -1173,7 +1200,7 @@
         state.lastCvTime = now;
         state.detectBusy = true;
 
-        state.personModel.detect(video, 5, 0.44).then((preds) => {
+        state.personModel.detect(video, 5, 0.38).then((preds) => {
           const persons = preds.filter(p => p.class === 'person');
           if (persons.length > 0 && video.videoWidth > 0 && video.videoHeight > 0) {
             const vw = video.videoWidth, vh = video.videoHeight;
@@ -1253,6 +1280,7 @@
       function createRoom() {
         requestFullscreenSafe();
         ensureAudio();
+        void ensurePersonModel();
         cleanupPeer();
         const code = generateCode();
         state.roomCode = code;
@@ -1290,6 +1318,7 @@
           showToast('اكتب كود الغرفة المكون من 4 أحرف');
           return;
         }
+        void ensurePersonModel();
         cleanupPeer();
         state.roomCode = code;
         state.isHost = false;
@@ -1319,14 +1348,26 @@
         state.mode = 'multi';
         state.inMatch = true;
         clearSoloTargets();
-        ensurePersonModel();
         resetMatchState();
         menuScreen.classList.add('hidden');
         hud.classList.remove('hidden');
         document.getElementById('hud-room').textContent = state.roomCode;
-        document.getElementById('hud-status').textContent = 'متصل';
+        document.getElementById('hud-status').textContent = 'تحميل نموذج الكشف...';
         requestFullscreenSafe();
-        await startCamera();
+
+        // Camera startup and model download run together; the model promise is shared
+        // with the preloader started when the player created/joined the room.
+        const [cameraReady, model] = await Promise.all([
+          startCamera(),
+          ensurePersonModel()
+        ]);
+        if (!model) {
+          document.getElementById('hud-status').textContent = 'فشل تحميل النموذج';
+        } else if (!cameraReady) {
+          document.getElementById('hud-status').textContent = 'الكاميرا غير متاحة';
+        } else {
+          document.getElementById('hud-status').textContent = 'متصل';
+        }
         enableGyro();
       }
 
@@ -1421,6 +1462,21 @@
       function fireWeapon() {
         if (!state.inMatch || state.reloading) return;
         ensureAudio();
+
+        // Online damage requires a loaded person detector and an active camera.
+        // Do not consume ammunition or register a false miss while either is unavailable.
+        if (state.mode === 'multi') {
+          if (!state.camActive) {
+            showToast('الكاميرا غير جاهزة — اسمح بإذن الكاميرا');
+            return;
+          }
+          if (!state.personModel) {
+            if (state.modelLoading) showToast('انتظر اكتمال تنزيل نموذج الكشف...');
+            else void ensurePersonModel();
+            return;
+          }
+        }
+
         const w = WEAPONS[state.weaponIdx];
         const now = performance.now();
         if (now - state.lastShot < w.rate) return;
