@@ -588,7 +588,7 @@
       const resultOverlay = document.getElementById('result-overlay');
 
       // Tiny grayscale frame used by the built-in tracker: 96x54 = 5,184 pixels.
-      // No TensorFlow, model weights, WASM runtime, or remote inference requests.
+      // No external neural runtime, pretrained weights, or remote inference requests.
       const sampleCanvas = document.createElement('canvas');
       const SW = 96, SH = 54;
       sampleCanvas.width = SW;
@@ -1565,6 +1565,10 @@
           }
           if (!state.targetBox || !state.targetTemplate) {
             showToast('المس الخصم على الشاشة أولاً لتثبيت التتبع');
+            return;
+          }
+          if (state.trackMisses > 0 || performance.now() - state.lastTrackTime > 280) {
+            showToast('التتبع مو ثابت حالياً — وجّه الكاميرا على الخصم');
             return;
           }
         }
