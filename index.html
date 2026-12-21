@@ -1261,6 +1261,7 @@
           state.detectorError = true;
           state.detectorReady = false;
           state.detectorLoading = false;
+          try { if (state.detectorWorker) state.detectorWorker.terminate(); } catch (_) {}
           state.detectorWorker = null;
           if (state.detectorWorkerUrl) URL.revokeObjectURL(state.detectorWorkerUrl);
           state.detectorWorkerUrl = null;
@@ -1402,7 +1403,7 @@
             if (usedIds.has(previous.id) || previous.misses > 1) continue;
             const iou = boxIoU(previous.box, detection.box);
             const distance = centerDistance(previous.box, detection.box);
-            const allowedDistance = Math.max(0.075, Math.max(previous.box.w, detection.box.w) * 0.65);
+            const allowedDistance = Math.max(0.05, Math.max(previous.box.h, detection.box.h) * 0.22);
             if (iou < 0.025 && distance > allowedDistance) continue;
 
             const matchScore = iou * 2.0 - distance;
@@ -1426,7 +1427,7 @@
                 h: old.h * (1 - mix) + current.h * mix
               },
               score: detection.score,
-              hits: bestTrack.hits + 1,
+              hits: bestTrack.misses > 0 ? bestTrack.hits : bestTrack.hits + 1,
               misses: 0,
               lastSeen: now
             });
@@ -1955,6 +1956,7 @@
       document.getElementById('btn-solo-ar').addEventListener('click', startSoloAR);
       document.getElementById('btn-cancel-room').addEventListener('click', () => {
         cleanupPeer();
+        releasePersonDetector();
         waitPanel.classList.add('hidden');
         menuActions.classList.remove('hidden');
       });
