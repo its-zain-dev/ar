@@ -463,7 +463,7 @@
         </div>
       </div>
 
-      <!-- Automatic lightweight person detection runs in background -->
+      <!-- Tap the opponent in the camera view to lock the lightweight local tracker. -->
     </div>
 
     <div class="bottom-bar">
@@ -1036,7 +1036,7 @@
         try {
           if (state.stream) state.stream.getTracks().forEach(t => t.stop());
           const stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+            video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 360 } },
             audio: false
           });
           state.stream = stream;
