@@ -463,7 +463,7 @@
         </div>
       </div>
 
-      <!-- Tap the opponent in the camera view to lock the lightweight local tracker. -->
+      <!-- Only detections classified as a person by the on-device detector can be selected. -->
     </div>
 
     <div class="bottom-bar">
@@ -546,19 +546,24 @@
         ammo: WEAPONS.map(w => w.mag),
         reloading: false,
         lastShot: 0,
-        // Camera & Strict CV Target Tracking
+        // On-device person detector + temporally confirmed person tracks.
         camActive: false,
         stream: null,
-        ambientLux: 0.6,
-        targetBox: null,   // normalized tracking rectangle
-        targetTemplate: null,
-        templateMean: 0,
-        trackCenterX: 0,
-        trackCenterY: 0,
+        targetBox: null,             // confirmed person's viewport-space box
+        personDetector: null,
+        detectorPromise: null,
+        detectorLoading: false,
+        detectorError: false,
+        personTracks: [],
+        nextPersonTrackId: 1,
+        selectedTrackId: null,
+        targetLastSeen: 0,
+        targetConfidence: 0,
         trackMisses: 0,
-        targetScore: 0,
-        lastTrackTime: 0,
-        lastLightTime: 0,
+        lastPersonDetectionAt: 0,
+        lastDetectorVideoTime: -1,
+        detectorTimestamp: 0,
+        detectorIntervalMs: 650,
         // Gyro
         gamma: 0,
         beta: 0,
@@ -587,24 +592,10 @@
       const waitPanel = document.getElementById('wait-panel');
       const resultOverlay = document.getElementById('result-overlay');
 
-      // Tiny grayscale frame used by the built-in tracker: 96x54 = 5,184 pixels.
-      // No external neural runtime, pretrained weights, or remote inference requests.
-      const sampleCanvas = document.createElement('canvas');
-      const SW = 96, SH = 54;
-      sampleCanvas.width = SW;
-      sampleCanvas.height = SH;
-      const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true, alpha: false });
-      const grayFrame = new Uint8Array(SW * SH);
-      const TRACK_COLS = 7, TRACK_ROWS = 9;
-      const trackOffsets = [];
-      for (let row = 0; row < TRACK_ROWS; row++) {
-        for (let col = 0; col < TRACK_COLS; col++) {
-          trackOffsets.push({
-            x: Math.round((col / (TRACK_COLS - 1) - 0.5) * 8),
-            y: Math.round((row / (TRACK_ROWS - 1) - 0.5) * 12)
-          });
-        }
-      }
+      // Person boxes are detected on-device; no frame pixels are sent to a server.
+      const PERSON_MODEL_URL =
+        'https://storage.googleapis.com/mediapipe-models/object_detector/ssd_mobilenet_v2/float16/1/ssd_mobilenet_v2.tflite';
+      const MEDIAPIPE_VERSION = '1.5.0';
 
       function showToast(msg, ms = 1400) {
         toastEl.textContent = msg;
@@ -1145,190 +1136,319 @@
 
       function clearTargetLock() {
         state.targetBox = null;
-        state.targetTemplate = null;
-        state.templateMean = 0;
+        state.selectedTrackId = null;
+        state.targetLastSeen = 0;
+        state.targetConfidence = 0;
         state.trackMisses = 0;
-        state.targetScore = 0;
       }
 
-      function captureGrayFrame() {
-        if (!state.camActive || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
-        sampleCtx.drawImage(video, 0, 0, SW, SH);
-        const rgba = sampleCtx.getImageData(0, 0, SW, SH).data;
-        let sum = 0;
-        for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
-          const gray = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
-          grayFrame[p] = gray;
-          sum += gray;
-        }
+      async function ensurePersonDetector() {
+        if (state.personDetector) return state.personDetector;
+        if (state.detectorPromise) return state.detectorPromise;
 
-        // Reuse the same frame for lighting; no extra canvas readback.
-        const now = performance.now();
-        if (now - state.lastLightTime > 1000) {
-          state.lastLightTime = now;
-          const avg = sum / grayFrame.length;
-          const nextLux = Math.max(0.28, Math.min(1, avg / 180));
-          if (Math.abs(nextLux - state.ambientLux) > 0.035) {
-            state.ambientLux = nextLux;
-            keyLight.intensity = 0.8 + nextLux * 1.1;
+        state.detectorLoading = true;
+        state.detectorError = false;
+        const status = document.getElementById('hud-status');
+        if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'تحميل كاشف الأشخاص...';
+
+        state.detectorPromise = (async () => {
+          try {
+            const visionModule = await import(
+              'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + MEDIAPIPE_VERSION + '/vision_bundle.mjs'
+            );
+            const visionFiles = await visionModule.FilesetResolver.forVisionTasks(
+              'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + MEDIAPIPE_VERSION + '/wasm'
+            );
+
+            const detector = await visionModule.ObjectDetector.createFromOptions(visionFiles, {
+              baseOptions: { modelAssetPath: PERSON_MODEL_URL },
+              runningMode: 'VIDEO',
+              scoreThreshold: 0.62,
+              maxResults: 5,
+              categoryAllowlist: ['person']
+            });
+
+            state.personDetector = detector;
+            state.detectorError = false;
+            if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'ابحث عن شخص داخل الكاميرا';
+            return detector;
+          } catch (err) {
+            state.detectorPromise = null;
+            state.detectorError = true;
+            if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'فشل تحميل كاشف الأشخاص';
+            if (state.inMatch) showToast('تعذر تحميل كاشف الأشخاص. افحص الإنترنت ثم اضغط إطلاق للمحاولة مجدداً.', 4200);
+            return null;
+          } finally {
+            state.detectorLoading = false;
+          }
+        })();
+
+        return state.detectorPromise;
+      }
+
+      function releasePersonDetector() {
+        try {
+          if (state.personDetector && typeof state.personDetector.close === 'function') {
+            state.personDetector.close();
+          }
+        } catch (_) {}
+        state.personDetector = null;
+        state.detectorPromise = null;
+        state.detectorLoading = false;
+        state.personTracks = [];
+        state.lastPersonDetectionAt = 0;
+        state.lastDetectorVideoTime = -1;
+        state.detectorTimestamp = 0;
+        clearTargetLock();
+      }
+
+      function clamp01(value) {
+        return Math.max(0, Math.min(1, value));
+      }
+
+      function getCameraCoverTransform() {
+        const vw = video.videoWidth || 1;
+        const vh = video.videoHeight || 1;
+        const scale = Math.max(window.innerWidth / vw, window.innerHeight / vh);
+        const shownW = vw * scale;
+        const shownH = vh * scale;
+        return {
+          vw, vh, scale,
+          offsetX: (window.innerWidth - shownW) * 0.5,
+          offsetY: (window.innerHeight - shownH) * 0.5,
+          shownW, shownH
+        };
+      }
+
+      function videoBoxToViewport(box) {
+        const t = getCameraCoverTransform();
+        const left = t.offsetX + box.x * t.shownW;
+        const top = t.offsetY + box.y * t.shownH;
+        const right = left + box.w * t.shownW;
+        const bottom = top + box.h * t.shownH;
+        const x1 = Math.max(0, Math.min(window.innerWidth, left));
+        const y1 = Math.max(0, Math.min(window.innerHeight, top));
+        const x2 = Math.max(0, Math.min(window.innerWidth, right));
+        const y2 = Math.max(0, Math.min(window.innerHeight, bottom));
+        if (x2 <= x1 || y2 <= y1) return null;
+        return {
+          x: x1 / window.innerWidth,
+          y: y1 / window.innerHeight,
+          w: (x2 - x1) / window.innerWidth,
+          h: (y2 - y1) / window.innerHeight,
+          distM: Math.max(1.8, Math.min(35, (0.58 / Math.max(0.08, box.h)) * 5.8))
+        };
+      }
+
+      function screenPointToVideo(clientX, clientY) {
+        const t = getCameraCoverTransform();
+        return {
+          x: (clientX - t.offsetX) / t.shownW,
+          y: (clientY - t.offsetY) / t.shownH
+        };
+      }
+
+      function boxIoU(a, b) {
+        const left = Math.max(a.x, b.x);
+        const top = Math.max(a.y, b.y);
+        const right = Math.min(a.x + a.w, b.x + b.w);
+        const bottom = Math.min(a.y + a.h, b.y + b.h);
+        const intersection = Math.max(0, right - left) * Math.max(0, bottom - top);
+        const union = a.w * a.h + b.w * b.h - intersection;
+        return union > 0 ? intersection / union : 0;
+      }
+
+      function centerDistance(a, b) {
+        return Math.hypot(
+          (a.x + a.w * 0.5) - (b.x + b.w * 0.5),
+          (a.y + a.h * 0.5) - (b.y + b.h * 0.5)
+        );
+      }
+
+      function normalizePersonDetections(result) {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh || !result || !Array.isArray(result.detections)) return [];
+
+        const candidates = [];
+        for (const detection of result.detections) {
+          const categories = detection.categories || [];
+          let score = 0;
+          let isPerson = false;
+          for (const category of categories) {
+            const name = String(category.categoryName || category.displayName || '').toLowerCase();
+            if (name === 'person') {
+              isPerson = true;
+              score = Math.max(score, Number(category.score) || 0);
+            }
+          }
+          if (!isPerson || score < 0.62) continue;
+
+          const b = detection.boundingBox;
+          if (!b) continue;
+          const x = clamp01(b.originX / vw);
+          const y = clamp01(b.originY / vh);
+          const w = Math.max(0, Math.min(1 - x, b.width / vw));
+          const h = Math.max(0, Math.min(1 - y, b.height / vh));
+
+          // Reject tiny, flat, or implausibly wide detections before they can be selected.
+          if (h < 0.095 || w < 0.025 || w * h < 0.0035 || w / Math.max(0.001, h) > 1.65) continue;
+          candidates.push({ box: { x, y, w, h }, score });
+        }
+        return candidates.sort((a, b) => b.score - a.score).slice(0, 5);
+      }
+
+      function updatePersonTracks(detections, now) {
+        const oldTracks = state.personTracks;
+        const usedIds = new Set();
+        const nextTracks = [];
+
+        for (const detection of detections) {
+          let bestTrack = null;
+          let bestMatch = -Infinity;
+
+          for (const previous of oldTracks) {
+            if (usedIds.has(previous.id) || previous.misses > 1) continue;
+            const iou = boxIoU(previous.box, detection.box);
+            const distance = centerDistance(previous.box, detection.box);
+            const allowedDistance = Math.max(0.075, Math.max(previous.box.w, detection.box.w) * 0.65);
+            if (iou < 0.025 && distance > allowedDistance) continue;
+
+            const matchScore = iou * 2.0 - distance;
+            if (matchScore > bestMatch) {
+              bestMatch = matchScore;
+              bestTrack = previous;
+            }
+          }
+
+          if (bestTrack) {
+            usedIds.add(bestTrack.id);
+            const old = bestTrack.box;
+            const current = detection.box;
+            const mix = 0.62;
+            nextTracks.push({
+              id: bestTrack.id,
+              box: {
+                x: old.x * (1 - mix) + current.x * mix,
+                y: old.y * (1 - mix) + current.y * mix,
+                w: old.w * (1 - mix) + current.w * mix,
+                h: old.h * (1 - mix) + current.h * mix
+              },
+              score: detection.score,
+              hits: bestTrack.hits + 1,
+              misses: 0,
+              lastSeen: now
+            });
+          } else {
+            nextTracks.push({
+              id: state.nextPersonTrackId++,
+              box: detection.box,
+              score: detection.score,
+              hits: 1,
+              misses: 0,
+              lastSeen: now
+            });
           }
         }
-        return true;
-      }
 
-      function makeTargetTemplate(cx, cy) {
-        const template = new Float32Array(trackOffsets.length);
-        let sum = 0;
-        for (let i = 0; i < trackOffsets.length; i++) {
-          const p = (cy + trackOffsets[i].y) * SW + cx + trackOffsets[i].x;
-          template[i] = grayFrame[p];
-          sum += template[i];
+        // Keep a track for one missed detector cycle only; it is not targetable during that gap.
+        for (const previous of oldTracks) {
+          if (usedIds.has(previous.id)) continue;
+          if (previous.misses < 1) {
+            nextTracks.push({ ...previous, misses: previous.misses + 1 });
+          }
         }
-        const mean = sum / template.length;
-        let variance = 0;
-        for (let i = 0; i < template.length; i++) {
-          const d = template[i] - mean;
-          variance += d * d;
+
+        state.personTracks = nextTracks;
+
+        if (state.selectedTrackId == null) return;
+        const selected = nextTracks.find(track => track.id === state.selectedTrackId);
+        if (selected && selected.misses === 0 && selected.hits >= 2) {
+          state.targetBox = videoBoxToViewport(selected.box);
+          state.targetLastSeen = now;
+          state.targetConfidence = selected.score;
+          state.trackMisses = state.targetBox ? 0 : 1;
+          return;
         }
-        return { values: template, mean, contrast: Math.sqrt(variance / template.length) };
+
+        state.targetBox = null;
+        state.trackMisses++;
+        if (!selected || selected.misses > 1 || state.trackMisses >= 2) {
+          clearTargetLock();
+          const status = document.getElementById('hud-status');
+          if (status) status.textContent = 'لم يعد الشخص ظاهراً — المسه بعد ظهوره';
+          showToast('فُقد الشخص من الكاميرا. لا تُحسب إصابة حتى يظهر مجدداً.', 2400);
+        }
       }
 
       function lockTargetAtScreen(clientX, clientY) {
-        if (!state.camActive || !captureGrayFrame()) {
-          showToast('الكاميرا بعد ما جاهزة');
+        if (!state.camActive || !state.personDetector || video.readyState < 2) {
+          showToast('كاشف الأشخاص أو الكاميرا بعده مو جاهز');
           return;
         }
 
-        // Map screen coordinates through object-fit: cover into the actual camera frame.
-        const vw = video.videoWidth, vh = video.videoHeight;
-        const scale = Math.max(window.innerWidth / vw, window.innerHeight / vh);
-        const shownW = vw * scale, shownH = vh * scale;
-        const nx = (clientX - (window.innerWidth - shownW) / 2) / shownW;
-        const ny = (clientY - (window.innerHeight - shownH) / 2) / shownH;
-        if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+        const point = screenPointToVideo(clientX, clientY);
+        if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return;
 
-        const padX = 5, padY = 7;
-        const cx = Math.max(padX, Math.min(SW - 1 - padX, Math.round(nx * SW)));
-        const cy = Math.max(padY, Math.min(SH - 1 - padY, Math.round(ny * SH)));
-        const sample = makeTargetTemplate(cx, cy);
-        if (sample.contrast < 2.2) {
-          showToast('اختار منطقة أوضح من جسم الخصم');
+        const now = performance.now();
+        let best = null;
+        let bestScore = -Infinity;
+
+        for (const track of state.personTracks) {
+          if (track.misses !== 0 || track.hits < 2 || now - track.lastSeen > state.detectorIntervalMs * 1.8) continue;
+          const b = track.box;
+          if (point.x < b.x || point.x > b.x + b.w || point.y < b.y || point.y > b.y + b.h) continue;
+          const center = centerDistance(b, { x: point.x, y: point.y, w: 0, h: 0 });
+          const score = track.score * 2 - center;
+          if (score > bestScore) {
+            bestScore = score;
+            best = track;
+          }
+        }
+
+        if (!best) {
+          showToast('ماكو شخص مؤكد بمكان اللمسة. وجّه الكاميرا على الخصم وانتظر ظهور إطار الشخص.', 3000);
           return;
         }
 
-        state.targetTemplate = sample.values;
-        state.templateMean = sample.mean;
-        state.trackCenterX = cx;
-        state.trackCenterY = cy;
+        state.selectedTrackId = best.id;
+        state.targetBox = videoBoxToViewport(best.box);
+        state.targetLastSeen = best.lastSeen;
+        state.targetConfidence = best.score;
         state.trackMisses = 0;
-        state.targetScore = 0;
-        state.targetBox = {
-          x: Math.max(0, Math.min(0.72, cx / SW - 0.14)),
-          y: Math.max(0, Math.min(0.52, cy / SH - 0.24)),
-          w: 0.28,
-          h: 0.48,
-          distM: 8
-        };
-        state.lastTrackTime = performance.now();
+
         const status = document.getElementById('hud-status');
-        if (status) status.textContent = 'الهدف مثبت';
-        showToast('تم تثبيت التتبع — وجّه المؤشر نحو الخصم', 2200);
+        if (status) status.textContent = 'شخص مؤكد — التتبع فعال';
+        showToast('تم تحديد شخص حقيقي. التصويب خارج إطاره لا يسبب ضرراً.', 2400);
       }
 
-      // CPU-only grayscale template matching at 96x54, limited to a small search window.
-      // Runs at 8 FPS and evaluates only 63 sample points per candidate position.
+      // Adaptive on-device person detection. The interval increases when inference is slow.
       function updateTargetTracking(now) {
-        if (!state.inMatch || state.mode !== 'multi' || !state.targetTemplate || !state.camActive) return;
-        if (now - state.lastTrackTime < 125) return;
-        state.lastTrackTime = now;
-        if (!captureGrayFrame()) return;
+        if (!state.inMatch || state.mode !== 'multi' || !state.camActive ||
+            !state.personDetector || video.readyState < 2) return;
+        if (now - state.lastPersonDetectionAt < state.detectorIntervalMs) return;
+        if (video.currentTime === state.lastDetectorVideoTime) return;
 
-        const template = state.targetTemplate;
-        let bestX = state.trackCenterX;
-        let bestY = state.trackCenterY;
-        let bestScore = Infinity;
-        const searchX = 12, searchY = 8;
-        // Array indices must be integers; the smoothed center is intentionally fractional.
-        const baseX = Math.round(state.trackCenterX);
-        const baseY = Math.round(state.trackCenterY);
-        const minX = Math.max(5, baseX - searchX);
-        const maxX = Math.min(SW - 6, baseX + searchX);
-        const minY = Math.max(7, baseY - searchY);
-        const maxY = Math.min(SH - 8, baseY + searchY);
+        state.lastPersonDetectionAt = now;
+        state.lastDetectorVideoTime = video.currentTime;
+        try {
+          const timestamp = Math.max(now, state.detectorTimestamp + 1);
+          state.detectorTimestamp = timestamp;
+          const started = performance.now();
+          const result = state.personDetector.detectForVideo(video, timestamp);
+          const inferenceMs = performance.now() - started;
 
-        for (let y = minY; y <= maxY; y += 1) {
-          for (let x = minX; x <= maxX; x += 1) {
-            let sum = 0;
-            for (let i = 0; i < trackOffsets.length; i++) {
-              const o = trackOffsets[i];
-              sum += grayFrame[(y + o.y) * SW + x + o.x];
-            }
-            const mean = sum / trackOffsets.length;
-            let error = 0;
-            for (let i = 0; i < trackOffsets.length; i++) {
-              const o = trackOffsets[i];
-              const current = grayFrame[(y + o.y) * SW + x + o.x] - mean;
-              error += Math.abs(current - (template[i] - state.templateMean));
-            }
-            const score = error / trackOffsets.length;
-            if (score < bestScore) {
-              bestScore = score;
-              bestX = x;
-              bestY = y;
-            }
-          }
-        }
-
-        state.targetScore = bestScore;
-        const maxError = sampleContrastThreshold(state.templateMean, template);
-        if (bestScore > maxError) {
+          // Aim for low CPU load on older phones; never run overlapping inference.
+          state.detectorIntervalMs = Math.max(650, Math.min(1400, inferenceMs * 2.2));
+          updatePersonTracks(normalizePersonDetections(result), now);
+        } catch (err) {
+          state.lastPersonDetectionAt = now + 1200;
+          state.targetBox = null;
           state.trackMisses++;
-          if (state.trackMisses >= 5) {
-            clearTargetLock();
-            const status = document.getElementById('hud-status');
-            if (status) status.textContent = 'المس الخصم لتثبيت التتبع';
-            showToast('فقدت التتبع — المس الخصم لتثبيته من جديد');
-          }
-          return;
+          const status = document.getElementById('hud-status');
+          if (status) status.textContent = 'تعذر تشغيل كشف الأشخاص';
+          showToast('توقف كاشف الأشخاص. أعد دخول الغرفة وحاول مجدداً.', 3000);
         }
-
-        state.trackMisses = 0;
-        const smoothing = bestScore < 12 ? 0.72 : 0.48;
-        state.trackCenterX += (bestX - state.trackCenterX) * smoothing;
-        state.trackCenterY += (bestY - state.trackCenterY) * smoothing;
-
-        // Very slow template adaptation avoids following a wrong background object.
-        if (bestScore < 18) {
-          for (let i = 0; i < trackOffsets.length; i++) {
-            const o = trackOffsets[i];
-            const value = grayFrame[(bestY + o.y) * SW + bestX + o.x];
-            template[i] = template[i] * 0.985 + value * 0.015;
-          }
-          let sum = 0;
-          for (let i = 0; i < template.length; i++) sum += template[i];
-          state.templateMean = sum / template.length;
-        }
-
-        const bw = 0.28, bh = 0.48;
-        const centerX = state.trackCenterX / SW;
-        const centerY = state.trackCenterY / SH;
-        state.targetBox = {
-          x: Math.max(0, Math.min(1 - bw, centerX - bw / 2)),
-          y: Math.max(0, Math.min(1 - bh, centerY - bh / 2)),
-          w: bw,
-          h: bh,
-          distM: 8
-        };
-      }
-
-      function sampleContrastThreshold(mean, template) {
-        let variance = 0;
-        for (let i = 0; i < template.length; i++) {
-          const d = template[i] - mean;
-          variance += d * d;
-        }
-        const contrast = Math.sqrt(variance / template.length);
-        return contrast < 7 ? 25 : 31;
       }
 
       // ─────────────────────────────────────────
@@ -1384,6 +1504,7 @@
       function createRoom() {
         requestFullscreenSafe();
         ensureAudio();
+        void ensurePersonDetector();
         cleanupPeer();
         const code = generateCode();
         state.roomCode = code;
@@ -1421,6 +1542,7 @@
           showToast('اكتب كود الغرفة المكون من 4 أحرف');
           return;
         }
+        void ensurePersonDetector();
         cleanupPeer();
         state.roomCode = code;
         state.isHost = false;
@@ -1455,14 +1577,26 @@
         hud.classList.remove('hidden');
         document.getElementById('hud-room').textContent = state.roomCode;
         clearTargetLock();
-        document.getElementById('hud-status').textContent = 'افتح الكاميرا ثم المس الخصم للتثبيت';
+        state.personTracks = [];
+        state.nextPersonTrackId = 1;
+        state.lastPersonDetectionAt = 0;
+        state.lastDetectorVideoTime = -1;
+        state.detectorIntervalMs = 650;
+        document.getElementById('hud-status').textContent = 'تشغيل كاشف الأشخاص...';
         requestFullscreenSafe();
 
-        const cameraReady = await startCamera();
-        document.getElementById('hud-status').textContent = cameraReady
-          ? 'المس الخصم لتثبيت التتبع'
-          : 'الكاميرا غير متاحة';
-        if (cameraReady) showToast('المس جسم الخصم على الشاشة لتثبيت التتبع', 3000);
+        const [cameraReady, detector] = await Promise.all([
+          startCamera(),
+          ensurePersonDetector()
+        ]);
+        if (!cameraReady) {
+          document.getElementById('hud-status').textContent = 'الكاميرا غير متاحة';
+        } else if (!detector) {
+          document.getElementById('hud-status').textContent = 'فشل تحميل كاشف الأشخاص';
+        } else {
+          document.getElementById('hud-status').textContent = 'ابحث عن الخصم داخل الكاميرا';
+          showToast('وجّه الكاميرا على الخصم. انتظر إطار PERSON ثم المسه.', 3200);
+        }
         enableGyro();
       }
 
@@ -1500,6 +1634,11 @@
 
       function resetMatchState() {
         clearTargetLock();
+        state.personTracks = [];
+        state.nextPersonTrackId = 1;
+        state.lastPersonDetectionAt = 0;
+        state.lastDetectorVideoTime = -1;
+        state.detectorIntervalMs = 650;
         state.myHp = 100;
         state.myArmor = 60;
         state.oppHp = 100;
@@ -1569,12 +1708,19 @@
             showToast('الكاميرا غير جاهزة — اسمح بإذن الكاميرا');
             return;
           }
-          if (!state.targetBox || !state.targetTemplate) {
-            showToast('المس الخصم على الشاشة أولاً لتثبيت التتبع');
+          if (!state.personDetector) {
+            if (!state.detectorLoading) void ensurePersonDetector();
+            showToast('كاشف الأشخاص مو جاهز — جاري المحاولة');
             return;
           }
-          if (state.trackMisses > 0 || performance.now() - state.lastTrackTime > 280) {
-            showToast('التتبع مو ثابت حالياً — وجّه الكاميرا على الخصم');
+          if (state.selectedTrackId == null || !state.targetBox) {
+            showToast('لا توجد إصابة ممكنة: انتظر تأكيد شخص حقيقي ثم المس إطاره');
+            return;
+          }
+          const targetAge = performance.now() - state.targetLastSeen;
+          if (state.trackMisses > 0 || targetAge > Math.max(1100, state.detectorIntervalMs * 1.8) ||
+              state.targetConfidence < 0.62) {
+            showToast('الشخص غير مؤكد حالياً — انتظر تحديث كاشف الأشخاص');
             return;
           }
         }
@@ -1749,6 +1895,7 @@
           state.stream = null;
         }
         state.camActive = false;
+        releasePersonDetector();
         hud.classList.add('hidden');
         resultOverlay.classList.add('hidden');
         waitPanel.classList.add('hidden');
@@ -1864,7 +2011,27 @@
               }
             }
           }
-          // Draw clean monochrome lock box ONLY if real target is locked
+          // Show only temporally confirmed person detections, never arbitrary background patches.
+          if (state.mode === 'multi') {
+            for (const person of state.personTracks) {
+              if (person.hits < 2 || person.misses !== 0) continue;
+              const personBox = videoBoxToViewport(person.box);
+              if (!personBox) continue;
+              const px = personBox.x * W, py = personBox.y * H;
+              const pw = personBox.w * W, ph = personBox.h * H;
+              cvCtxUI.strokeStyle = person.id === state.selectedTrackId
+                ? 'rgba(255,255,255,0.95)' : 'rgba(190,200,210,0.65)';
+              cvCtxUI.lineWidth = person.id === state.selectedTrackId ? 2.2 : 1.2;
+              cvCtxUI.strokeRect(px, py, pw, ph);
+              cvCtxUI.fillStyle = 'rgba(12,14,18,0.72)';
+              cvCtxUI.fillRect(px, Math.max(0, py - 18), 58, 16);
+              cvCtxUI.fillStyle = '#ffffff';
+              cvCtxUI.font = 'bold 10px Inter, sans-serif';
+              cvCtxUI.fillText('PERSON', px + 4, Math.max(11, py - 6));
+            }
+          }
+
+          // Draw the selected, detector-confirmed person box.
           if (state.targetBox) {
             const tb = state.targetBox;
             const x = tb.x * W, y = tb.y * H, w = tb.w * W, h = tb.h * H;
