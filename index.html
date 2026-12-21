@@ -1129,6 +1129,20 @@
         });
       }
 
+      async function loadFirstAvailableScript(urls, globalName) {
+        if (typeof window[globalName] !== 'undefined') return;
+        let lastError = null;
+        for (const src of urls) {
+          try {
+            await loadScriptOnce(src);
+            if (typeof window[globalName] !== 'undefined') return;
+          } catch (err) {
+            lastError = err;
+          }
+        }
+        throw lastError || new Error(`Unable to load ${globalName}`);
+      }
+
       async function ensurePersonModel() {
         if (state.personModel) return state.personModel;
         if (state.modelPromise) return state.modelPromise;
@@ -1137,14 +1151,16 @@
         showToast('جاري تنزيل نموذج كشف الأشخاص...', 2600);
         state.modelPromise = (async () => {
           try {
-            if (typeof tf === 'undefined') {
-              await loadScriptOnce('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js');
-            }
+            await loadFirstAvailableScript([
+              'https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js',
+              'https://unpkg.com/@tensorflow/tfjs@4.20.0/dist/tf.min.js'
+            ], 'tf');
             if (typeof tf === 'undefined') throw new Error('TensorFlow.js failed to load');
 
-            if (typeof cocoSsd === 'undefined') {
-              await loadScriptOnce('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
-            }
+            await loadFirstAvailableScript([
+              'https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js',
+              'https://unpkg.com/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js'
+            ], 'cocoSsd');
             if (typeof cocoSsd === 'undefined') throw new Error('COCO-SSD failed to load');
 
             let backendReady = await tf.setBackend('webgl').catch(() => false);
