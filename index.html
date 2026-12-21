@@ -1232,11 +1232,12 @@
               } else if (message.type === 'DETECT_RESULT') {
                 state.detectorPending = false;
                 state.detectorIntervalMs = Math.max(500, Math.min(1000, (Number(message.inferenceMs) || 300) * 1.7));
-                updatePersonTracks({
+                const detections = normalizePersonDetections({
                   detections: message.detections || [],
                   frameWidth: message.frameWidth,
                   frameHeight: message.frameHeight
-                }, performance.now());
+                });
+                updatePersonTracks(detections, performance.now());
               } else if (message.type === 'DETECT_ERROR') {
                 state.detectorPending = false;
                 state.targetBox = null;
