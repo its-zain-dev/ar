@@ -552,7 +552,7 @@
         ambientLux: 0.6,
         targetBox: null,   // {x, y, w, h, distM}
         lastBoxTime: 0,
-        lastCvTime: 0,
+        lastDetectTime: 0,
         personModel: null,
         modelLoading: false,
         modelPromise: null,
@@ -1196,8 +1196,8 @@
           state.targetBox = null;
         }
 
-        if (!state.personModel || state.detectBusy || now - state.lastCvTime < 240) return;
-        state.lastCvTime = now;
+        if (!state.personModel || state.detectBusy || now - state.lastDetectTime < 240) return;
+        state.lastDetectTime = now;
         state.detectBusy = true;
 
         state.personModel.detect(video, 5, 0.38).then((preds) => {
