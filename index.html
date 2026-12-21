@@ -1223,8 +1223,8 @@
         state.trackMisses = 0;
         state.targetScore = 0;
         state.targetBox = {
-          x: Math.max(0, cx / SW - 0.14),
-          y: Math.max(0, cy / SH - 0.24),
+          x: Math.max(0, Math.min(0.72, cx / SW - 0.14)),
+          y: Math.max(0, Math.min(0.52, cy / SH - 0.24)),
           w: 0.28,
           h: 0.48,
           distM: 8
@@ -1507,6 +1507,9 @@
         state.ammo = WEAPONS.map(w => w.mag);
         state.reloading = false;
         resultOverlay.classList.add('hidden');
+        if (state.mode === 'multi') {
+          document.getElementById('hud-status').textContent = 'المس الخصم لتثبيت التتبع';
+        }
         updateHUD();
       }
 
