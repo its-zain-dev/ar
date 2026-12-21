@@ -550,10 +550,13 @@
         camActive: false,
         stream: null,
         targetBox: null,             // confirmed person's viewport-space box
-        personDetector: null,
+        detectorWorker: null,
+        detectorWorkerUrl: null,
         detectorPromise: null,
         detectorLoading: false,
+        detectorReady: false,
         detectorError: false,
+        detectorPending: false,
         personTracks: [],
         nextPersonTrackId: 1,
         selectedTrackId: null,
@@ -1142,8 +1145,58 @@
         state.trackMisses = 0;
       }
 
-      async function ensurePersonDetector() {
-        if (state.personDetector) return state.personDetector;
+      function createPersonDetectorWorkerSource() {
+        return [
+          'let detector = null;',
+          'let closing = false;',
+          'self.onmessage = async (event) => {',
+          '  const data = event.data || {};',
+          '  if (data.type === "CLOSE") {',
+          '    closing = true;',
+          '    try { if (detector && detector.close) detector.close(); } catch (_) {}',
+          '    detector = null;',
+          '    self.close();',
+          '    return;',
+          '  }',
+          '  if (data.type === "INIT") {',
+          '    try {',
+          '      const mp = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + data.version + "/vision_bundle.mjs");',
+          '      const files = await mp.FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + data.version + "/wasm");',
+          '      detector = await mp.ObjectDetector.createFromOptions(files, {',
+          '        baseOptions: { modelAssetPath: data.modelUrl, delegate: "CPU" },',
+          '        runningMode: "VIDEO", scoreThreshold: 0.62, maxResults: 5, categoryAllowlist: ["person"]',
+          '      });',
+          '      if (closing) { try { detector.close(); } catch (_) {} self.close(); return; }',
+          '      self.postMessage({ type: "READY" });',
+          '    } catch (error) {',
+          '      self.postMessage({ type: "INIT_ERROR", error: String(error && error.message || error) });',
+          '    }',
+          '    return;',
+          '  }',
+          '  if (data.type === "DETECT") {',
+          '    const bitmap = data.bitmap;',
+          '    if (!detector || closing) { if (bitmap) bitmap.close(); return; }',
+          '    const started = performance.now();',
+          '    try {',
+          '      const result = detector.detectForVideo(bitmap, data.timestamp);',
+          '      const detections = (result.detections || []).map((d) => ({',
+          '        boundingBox: d.boundingBox ? { originX: d.boundingBox.originX, originY: d.boundingBox.originY, width: d.boundingBox.width, height: d.boundingBox.height } : null,',
+          '        categories: (d.categories || []).map((x) => ({ categoryName: x.categoryName, displayName: x.displayName, score: x.score }))',
+          '      }));',
+          '      const inferenceMs = performance.now() - started;',
+          '      bitmap.close();',
+          '      self.postMessage({ type: "DETECT_RESULT", detections, inferenceMs });',
+          '    } catch (error) {',
+          '      try { bitmap.close(); } catch (_) {}',
+          '      self.postMessage({ type: "DETECT_ERROR", error: String(error && error.message || error) });',
+          '    }',
+          '  }',
+          '};'
+        ].join("\n");
+      }
+
+      function ensurePersonDetector() {
+        if (state.detectorReady && state.detectorWorker) return Promise.resolve(state.detectorWorker);
         if (state.detectorPromise) return state.detectorPromise;
 
         state.detectorLoading = true;
@@ -1151,50 +1204,88 @@
         const status = document.getElementById('hud-status');
         if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'تحميل كاشف الأشخاص...';
 
-        state.detectorPromise = (async () => {
+        state.detectorPromise = new Promise((resolve, reject) => {
+          let workerUrl = null;
           try {
-            const visionModule = await import(
-              'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + MEDIAPIPE_VERSION + '/vision_bundle.mjs'
-            );
-            const visionFiles = await visionModule.FilesetResolver.forVisionTasks(
-              'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + MEDIAPIPE_VERSION + '/wasm'
-            );
+            const source = createPersonDetectorWorkerSource();
+            workerUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+            const worker = new Worker(workerUrl);
+            state.detectorWorker = worker;
+            state.detectorWorkerUrl = workerUrl;
 
-            const detector = await visionModule.ObjectDetector.createFromOptions(visionFiles, {
-              baseOptions: { modelAssetPath: PERSON_MODEL_URL },
-              runningMode: 'VIDEO',
-              scoreThreshold: 0.62,
-              maxResults: 5,
-              categoryAllowlist: ['person']
+            worker.onmessage = (event) => {
+              const message = event.data || {};
+              if (message.type === 'READY') {
+                state.detectorReady = true;
+                state.detectorLoading = false;
+                if (state.detectorWorkerUrl) URL.revokeObjectURL(state.detectorWorkerUrl);
+                state.detectorWorkerUrl = null;
+                if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'ابحث عن شخص داخل الكاميرا';
+                resolve(worker);
+              } else if (message.type === 'INIT_ERROR') {
+                state.detectorError = true;
+                state.detectorReady = false;
+                state.detectorLoading = false;
+                reject(new Error(message.error || 'MediaPipe initialization failed'));
+              } else if (message.type === 'DETECT_RESULT') {
+                state.detectorPending = false;
+                state.detectorIntervalMs = Math.max(650, Math.min(1400, (Number(message.inferenceMs) || 300) * 2.2));
+                updatePersonTracks({ detections: message.detections || [] }, performance.now());
+              } else if (message.type === 'DETECT_ERROR') {
+                state.detectorPending = false;
+                state.targetBox = null;
+                state.trackMisses++;
+                if (state.inMatch) showToast('تعذر تحليل إطار الكاميرا. أعد توجيه الكاميرا نحو الشخص.', 2200);
+              }
+            };
+
+            worker.onerror = (event) => {
+              state.detectorPending = false;
+              state.detectorError = true;
+              state.detectorReady = false;
+              state.detectorLoading = false;
+              reject(new Error(event.message || 'Person detector worker failed'));
+            };
+
+            worker.postMessage({
+              type: 'INIT',
+              version: MEDIAPIPE_VERSION,
+              modelUrl: PERSON_MODEL_URL
             });
-
-            state.personDetector = detector;
-            state.detectorError = false;
-            if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'ابحث عن شخص داخل الكاميرا';
-            return detector;
-          } catch (err) {
-            state.detectorPromise = null;
-            state.detectorError = true;
-            if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'فشل تحميل كاشف الأشخاص';
-            if (state.inMatch) showToast('تعذر تحميل كاشف الأشخاص. افحص الإنترنت ثم اضغط إطلاق للمحاولة مجدداً.', 4200);
-            return null;
-          } finally {
-            state.detectorLoading = false;
+          } catch (error) {
+            if (workerUrl) URL.revokeObjectURL(workerUrl);
+            reject(error);
           }
-        })();
+        }).then(worker => worker).catch(error => {
+          state.detectorPromise = null;
+          state.detectorError = true;
+          state.detectorReady = false;
+          state.detectorLoading = false;
+          state.detectorWorker = null;
+          if (state.detectorWorkerUrl) URL.revokeObjectURL(state.detectorWorkerUrl);
+          state.detectorWorkerUrl = null;
+          if (state.inMatch && state.mode === 'multi' && status) status.textContent = 'فشل تحميل كاشف الأشخاص';
+          if (state.inMatch) showToast('تعذر تحميل كاشف الأشخاص. افحص الإنترنت ثم اضغط إطلاق للمحاولة مجدداً.', 4200);
+          return null;
+        });
 
         return state.detectorPromise;
       }
 
       function releasePersonDetector() {
         try {
-          if (state.personDetector && typeof state.personDetector.close === 'function') {
-            state.personDetector.close();
+          if (state.detectorWorker) {
+            state.detectorWorker.postMessage({ type: 'CLOSE' });
+            state.detectorWorker.terminate();
           }
         } catch (_) {}
-        state.personDetector = null;
+        if (state.detectorWorkerUrl) URL.revokeObjectURL(state.detectorWorkerUrl);
+        state.detectorWorker = null;
+        state.detectorWorkerUrl = null;
         state.detectorPromise = null;
         state.detectorLoading = false;
+        state.detectorReady = false;
+        state.detectorPending = false;
         state.personTracks = [];
         state.lastPersonDetectionAt = 0;
         state.lastDetectorVideoTime = -1;
@@ -1425,30 +1516,29 @@
       // Adaptive on-device person detection. The interval increases when inference is slow.
       function updateTargetTracking(now) {
         if (!state.inMatch || state.mode !== 'multi' || !state.camActive ||
-            !state.personDetector || video.readyState < 2) return;
-        if (now - state.lastPersonDetectionAt < state.detectorIntervalMs) return;
+            !state.detectorWorker || !state.detectorReady || video.readyState < 2) return;
+        if (state.detectorPending || now - state.lastPersonDetectionAt < state.detectorIntervalMs) return;
         if (video.currentTime === state.lastDetectorVideoTime) return;
 
         state.lastPersonDetectionAt = now;
         state.lastDetectorVideoTime = video.currentTime;
-        try {
-          const timestamp = Math.max(now, state.detectorTimestamp + 1);
-          state.detectorTimestamp = timestamp;
-          const started = performance.now();
-          const result = state.personDetector.detectForVideo(video, timestamp);
-          const inferenceMs = performance.now() - started;
+        state.detectorPending = true;
+        const timestamp = Math.max(now, state.detectorTimestamp + 1);
+        state.detectorTimestamp = timestamp;
 
-          // Aim for low CPU load on older phones; never run overlapping inference.
-          state.detectorIntervalMs = Math.max(650, Math.min(1400, inferenceMs * 2.2));
-          updatePersonTracks(normalizePersonDetections(result), now);
-        } catch (err) {
-          state.lastPersonDetectionAt = now + 1200;
+        // createImageBitmap copies this frame; WASM inference runs off the UI thread.
+        createImageBitmap(video).then(bitmap => {
+          if (!state.inMatch || !state.detectorWorker || !state.detectorReady) {
+            bitmap.close();
+            state.detectorPending = false;
+            return;
+          }
+          state.detectorWorker.postMessage({ type: 'DETECT', bitmap, timestamp }, [bitmap]);
+        }).catch(() => {
+          state.detectorPending = false;
           state.targetBox = null;
           state.trackMisses++;
-          const status = document.getElementById('hud-status');
-          if (status) status.textContent = 'تعذر تشغيل كشف الأشخاص';
-          showToast('توقف كاشف الأشخاص. أعد دخول الغرفة وحاول مجدداً.', 3000);
-        }
+        });
       }
 
       // ─────────────────────────────────────────
@@ -1708,7 +1798,7 @@
             showToast('الكاميرا غير جاهزة — اسمح بإذن الكاميرا');
             return;
           }
-          if (!state.personDetector) {
+          if (!state.detectorWorker || !state.detectorReady) {
             if (!state.detectorLoading) void ensurePersonDetector();
             showToast('كاشف الأشخاص مو جاهز — جاري المحاولة');
             return;
