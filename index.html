@@ -1240,15 +1240,16 @@
             };
 
             worker.onerror = (event) => {
+              const wasLoading = state.detectorLoading;
               state.detectorPending = false;
               state.detectorError = true;
               state.detectorReady = false;
               state.detectorLoading = false;
               if (state.detectorWorker === worker) state.detectorWorker = null;
-              if (state.detectorPromise && state.detectorReady === false) state.detectorPromise = null;
+              state.detectorPromise = null;
               try { worker.terminate(); } catch (_) {}
               const error = new Error(event.message || 'Person detector worker failed');
-              if (state.detectorLoading) reject(error);
+              if (wasLoading) reject(error);
               else if (state.inMatch) showToast('تعطل عامل كشف الأشخاص. اضغط إطلاق لإعادة تشغيله.', 3000);
             };
 
