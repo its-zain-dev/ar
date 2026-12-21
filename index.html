@@ -1184,8 +1184,10 @@
           '        categories: (d.categories || []).map((x) => ({ categoryName: x.categoryName, displayName: x.displayName, score: x.score }))',
           '      }));',
           '      const inferenceMs = performance.now() - started;',
+          '      const frameWidth = bitmap.width;',
+          '      const frameHeight = bitmap.height;',
           '      bitmap.close();',
-          '      self.postMessage({ type: "DETECT_RESULT", detections, inferenceMs });',
+          '      self.postMessage({ type: "DETECT_RESULT", detections, inferenceMs, frameWidth, frameHeight });',
           '    } catch (error) {',
           '      try { bitmap.close(); } catch (_) {}',
           '      self.postMessage({ type: "DETECT_ERROR", error: String(error && error.message || error) });',
@@ -1230,7 +1232,11 @@
               } else if (message.type === 'DETECT_RESULT') {
                 state.detectorPending = false;
                 state.detectorIntervalMs = Math.max(650, Math.min(1400, (Number(message.inferenceMs) || 300) * 2.2));
-                updatePersonTracks({ detections: message.detections || [] }, performance.now());
+                updatePersonTracks({
+                  detections: message.detections || [],
+                  frameWidth: message.frameWidth,
+                  frameHeight: message.frameHeight
+                }, performance.now());
               } else if (message.type === 'DETECT_ERROR') {
                 state.detectorPending = false;
                 state.targetBox = null;
@@ -1364,8 +1370,8 @@
       }
 
       function normalizePersonDetections(result) {
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
+        const vw = result.frameWidth || video.videoWidth;
+        const vh = result.frameHeight || video.videoHeight;
         if (!vw || !vh || !result || !Array.isArray(result.detections)) return [];
 
         const candidates = [];
@@ -1533,8 +1539,11 @@
         const timestamp = Math.max(now, state.detectorTimestamp + 1);
         state.detectorTimestamp = timestamp;
 
-        // createImageBitmap copies this frame; WASM inference runs off the UI thread.
-        createImageBitmap(video).then(bitmap => {
+        // Resize before inference: 320x180 keeps transfer and preprocessing light.
+        // Fall back to the native frame on browsers without resize support.
+        createImageBitmap(video, { resizeWidth: 320, resizeHeight: 180, resizeQuality: 'low' })
+          .catch(() => createImageBitmap(video))
+          .then(bitmap => {
           if (!state.inMatch || !state.detectorWorker || !state.detectorReady) {
             bitmap.close();
             state.detectorPending = false;
